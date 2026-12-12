@@ -5,6 +5,7 @@ use git2::Repository;
 pub const REPO_FLAGS: git2::RepositoryOpenFlags = git2::RepositoryOpenFlags::NO_SEARCH;
 
 pub const AVERAGE_DAYS_TO_HASH_EVERYTHING: u64 = 365;
+pub const NUM_COPYING_THREADS: u64 = 10;
 
 pub const IGNORED_NAMES: [&str; 5] = [
     ".backup_uuids.txt",

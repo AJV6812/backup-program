@@ -1,12 +1,14 @@
 use std::{
-    fs::{self, File},
+    fs::{self, File, read_to_string},
     io::{Read, Write},
     path::PathBuf,
     thread::{self, sleep},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use git2::Repository;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 struct TestData {
     test_folder: PathBuf,
@@ -16,6 +18,15 @@ struct TestData {
 
 const RELATIVE_BACKUP_DUMP_LOCATION: &str = ".backup/backup.json";
 const RELATIVE_UUIDS_LOCATION: &str = ".backup_uuids.txt";
+//TODO: see below
+// Check also
+// - Correctness under normal conditions
+// - Test symlinks aren't copied properly
+// - Check that file count is accurate
+// Benchmark
+
+//Future
+//- Maybe I should check timezone stuff?
 
 impl TestData {
     fn new(test_name: &str) -> Self {
@@ -31,9 +42,11 @@ impl TestData {
         let origin_folder = format!("{}/folder", test_data.origin);
         let origin_folder_file = format!("{}/data.txt", origin_folder);
         let origin_file = format!("{}/data.txt", test_data.origin);
+        let origin_empty_folder = format!("{}/folder", origin_folder);
 
         fs::create_dir(&test_data.origin).unwrap();
         fs::create_dir(origin_folder).unwrap();
+        fs::create_dir(origin_empty_folder).unwrap();
         let mut f = File::create(origin_file).unwrap();
         writeln!(f, "Stuff").unwrap();
         let mut f = File::create(origin_folder_file).unwrap();
@@ -270,4 +283,85 @@ fn file_modified_during_test() -> Result<(), anyhow::Error> {
     assert!(files_equal(&origin_mod_path, &dest_mod_path)?);
     assert!(files_equal(&origin_new_path, &dest_new_path)?);
     Ok(())
+}
+
+#[test]
+fn files_and_folders_switch() {
+    let test_data = TestData::new("test13");
+
+    backup::attempt_full_backup(&test_data.dest, &test_data.origin, false).unwrap();
+
+    let test_folder = format!("{}/folder", test_data.origin);
+    let test_file = format!("{}/data.txt", test_data.origin);
+    let dest_test_folder = format!("{}/folder", test_data.dest);
+    let dest_test_file = format!("{}/data.txt", test_data.dest);
+
+    assert!(fs::exists(&test_folder).unwrap());
+    fs::remove_dir_all(&test_folder).unwrap();
+    let mut file = File::create(&test_folder).unwrap();
+    writeln!(file, "New Data").unwrap();
+    drop(file);
+    fs::remove_file(&test_file).unwrap();
+    fs::create_dir(test_file).unwrap();
+
+    backup::attempt_update_backup(&test_data.dest, false).unwrap();
+
+    assert!(read_to_string(dest_test_folder).unwrap() == "New Data");
+    assert!(fs::metadata(dest_test_file).unwrap().is_dir());
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SerializableBackupData {
+    origin: String,
+    destination: String,
+    last_backup: SystemTime,
+    files: usize,
+    folders: usize,
+    dump_secret: Uuid,
+}
+
+#[test]
+fn modification_to_destination_in_past() {
+    let test_data = TestData::new("test13");
+
+    backup::attempt_full_backup(&test_data.dest, &test_data.origin, false).unwrap();
+
+    let last_year = SystemTime::now() - Duration::new(365 * 24 * 60 * 60, 0);
+
+    let test_file = format!("{}/data.txt", test_data.origin);
+    let destination_backup_log = format!("{}/.backup/.backup.json", test_data.dest);
+    let dest_test_file = format!("{}/data.txt", test_data.dest);
+
+    fs::remove_file(&dest_test_file).unwrap();
+    let mut file = File::create(&dest_test_file).unwrap();
+    writeln!(file, "Rubbish").unwrap();
+    drop(file);
+
+    backup::attempt_update_backup(&test_data.dest, false).unwrap();
+    assert!(read_to_string(&test_file).unwrap() != read_to_string(&dest_test_file).unwrap());
+
+    let mut backup_file = File::open(&destination_backup_log).unwrap();
+
+    let mut backup_data_str = String::new();
+    backup_file
+        .read_to_string(&mut backup_data_str)
+        .expect("Should be able to read backup dump");
+
+    let mut serialise_backup_data =
+        serde_json::from_str::<SerializableBackupData>(&backup_data_str)
+            .expect("Backup Dump Corrupted");
+
+    serialise_backup_data.last_backup = last_year;
+
+    backup_file
+        .write_all(
+            serde_json::to_string(&serialise_backup_data)
+                .unwrap()
+                .as_bytes(),
+        )
+        .expect("Could not save backup data!");
+    drop(backup_file);
+
+    backup::attempt_update_backup(&test_data.dest, false).unwrap();
+    assert!(read_to_string(&test_file).unwrap() == read_to_string(&dest_test_file).unwrap());
 }

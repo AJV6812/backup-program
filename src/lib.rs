@@ -1,4 +1,5 @@
 #![allow(clippy::permissions_set_readonly_false)]
+#![feature(mpmc_channel)]
 
 mod config;
 mod status;
@@ -6,7 +7,7 @@ mod status;
 //TODO: Use more copying threads as well
 
 use anyhow::bail;
-use config::{AVERAGE_DAYS_TO_HASH_EVERYTHING, REPO_FLAGS, ignore, protect};
+use config::{AVERAGE_DAYS_TO_HASH_EVERYTHING, NUM_COPYING_THREADS, REPO_FLAGS, ignore, protect};
 use git2::Repository;
 use rand::random;
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,9 @@ use std::fs;
 use std::fs::{File, read_to_string};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::thread;
+use std::sync::{mpmc, mpsc};
 use std::thread::sleep;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use std::time::SystemTime;
 use time::format_description;
@@ -237,7 +238,6 @@ fn check_file(
 
     //TODO: Check random_check_probability works as intended
     if random::<f32>() <= random_check_probability {
-        //TODO: This hash computation is in the wrong thread
         let hash_mismatch = compute_hash(origin_path)? != compute_hash(destination_path)?;
         return Ok((hash_mismatch, true));
     }
@@ -251,7 +251,7 @@ fn get_git_repo(path: &PathBuf) -> Option<Repository> {
 fn backup_folder(
     backup_data: &BackupData,
     relative_path: PathBuf,
-    backup_tx: &mpsc::Sender<PathBuf>,
+    backup_tx: &mpmc::Sender<PathBuf>,
     status_tx: &mpsc::Sender<StatusUpdate>,
     repo: &Option<Repository>,
     mut logging_open: bool,
@@ -554,55 +554,60 @@ pub fn attempt_update_backup(
     assert!(secrets.contains(&backup_data.dump_secret));
 
     let (status_tx, status_rx) = mpsc::channel::<StatusUpdate>();
-    let (backup_tx, backup_rx) = mpsc::channel::<PathBuf>();
+    let (backup_tx, backup_rx) = mpmc::channel::<PathBuf>();
 
-    let child_status_tx = status_tx.clone();
-    let child_backup_data = backup_data.clone();
-    let handle1 = thread::spawn(move || {
-        let mut logging_open = true;
-        for recv in backup_rx {
-            let (must_be_copied, already_exists) =
-                check_file(&child_backup_data, &recv, random_check_probability).unwrap_or_else(
-                    |e| {
-                        debug_dbg!(e);
-                        if logging_open {
-                            child_status_tx
-                                .send(StatusUpdate::FileFailed(
-                                    recv.clone().into_string().unwrap(),
-                                ))
-                                .unwrap_or_else(|e| {
-                                    debug_dbg!(e);
-                                    logging_open = false;
-                                });
-                        }
-                        (false, false)
-                    },
-                );
-            if must_be_copied {
-                copy_file(&child_backup_data, &recv, &child_status_tx, already_exists)
-                    .unwrap_or_else(|e| {
-                        debug_dbg!(e);
-                        if logging_open {
-                            child_status_tx
-                                .send(StatusUpdate::FileFailed(recv.into_string().unwrap()))
-                                .unwrap_or_else(|e| {
-                                    debug_dbg!(e);
-                                    logging_open = false;
-                                })
-                        }
-                    });
-            } else {
-                if logging_open {
-                    child_status_tx
-                        .send(StatusUpdate::FileUnchanged())
-                        .unwrap_or_else(|e| {
-                            logging_open = false;
+    let mut handles = Vec::<JoinHandle<()>>::new();
+
+    for _ in 0..NUM_COPYING_THREADS {
+        let child_status_tx = status_tx.clone();
+        let child_backup_rx = backup_rx.clone();
+        let child_backup_data = backup_data.clone();
+        handles.push(thread::spawn(move || {
+            let mut logging_open = true;
+            for recv in child_backup_rx {
+                let (must_be_copied, already_exists) =
+                    check_file(&child_backup_data, &recv, random_check_probability).unwrap_or_else(
+                        |e| {
                             debug_dbg!(e);
+                            if logging_open {
+                                child_status_tx
+                                    .send(StatusUpdate::FileFailed(
+                                        recv.clone().into_string().unwrap(),
+                                    ))
+                                    .unwrap_or_else(|e| {
+                                        debug_dbg!(e);
+                                        logging_open = false;
+                                    });
+                            }
+                            (false, false)
+                        },
+                    );
+                if must_be_copied {
+                    copy_file(&child_backup_data, &recv, &child_status_tx, already_exists)
+                        .unwrap_or_else(|e| {
+                            debug_dbg!(e);
+                            if logging_open {
+                                child_status_tx
+                                    .send(StatusUpdate::FileFailed(recv.into_string().unwrap()))
+                                    .unwrap_or_else(|e| {
+                                        debug_dbg!(e);
+                                        logging_open = false;
+                                    })
+                            }
                         });
+                } else {
+                    if logging_open {
+                        child_status_tx
+                            .send(StatusUpdate::FileUnchanged())
+                            .unwrap_or_else(|e| {
+                                logging_open = false;
+                                debug_dbg!(e);
+                            });
+                    }
                 }
             }
-        }
-    });
+        }));
+    }
 
     let child_backup_data = backup_data.clone();
 
@@ -626,7 +631,9 @@ pub fn attempt_update_backup(
         });
 
     drop(backup_tx);
-    handle1.join().unwrap();
+    for handle in handles {
+        handle.join().unwrap();
+    }
     drop(status_tx);
     handle2.join().unwrap()
 }
