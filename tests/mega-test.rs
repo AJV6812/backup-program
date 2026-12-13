@@ -306,7 +306,7 @@ fn files_and_folders_switch() {
 
     backup::attempt_update_backup(&test_data.dest, false).unwrap();
 
-    assert!(read_to_string(dest_test_folder).unwrap() == "New Data");
+    assert!(read_to_string(dest_test_folder).unwrap() == "New Data\n");
     assert!(fs::metadata(dest_test_file).unwrap().is_dir());
 }
 
@@ -322,14 +322,14 @@ struct SerializableBackupData {
 
 #[test]
 fn modification_to_destination_in_past() {
-    let test_data = TestData::new("test13");
+    let test_data = TestData::new("test14");
 
     backup::attempt_full_backup(&test_data.dest, &test_data.origin, false).unwrap();
 
     let last_year = SystemTime::now() - Duration::new(365 * 24 * 60 * 60, 0);
 
     let test_file = format!("{}/data.txt", test_data.origin);
-    let destination_backup_log = format!("{}/.backup/.backup.json", test_data.dest);
+    let destination_backup_log = format!("{}/.backup/backup.json", test_data.dest);
     let dest_test_file = format!("{}/data.txt", test_data.dest);
 
     fs::remove_file(&dest_test_file).unwrap();
@@ -352,6 +352,8 @@ fn modification_to_destination_in_past() {
             .expect("Backup Dump Corrupted");
 
     serialise_backup_data.last_backup = last_year;
+
+    let mut backup_file = File::create(&destination_backup_log).unwrap();
 
     backup_file
         .write_all(
